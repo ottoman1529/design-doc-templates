@@ -13,6 +13,7 @@ docs/design/
   examples/
     business-day-calculator.md  # 記入例：営業日計算部品（架空）
     order-cancel-api.md         # 記入例：注文キャンセルAPI（架空）
+    login-with-cognito.md       # 記入例：Cognitoログインとロール制御（架空、SPAを含む）
   〈チケット番号〉-〈概要〉.md      # 各開発の設計書（例：1234-order-cancel.md）
 ```
 
