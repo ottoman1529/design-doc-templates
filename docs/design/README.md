@@ -7,6 +7,7 @@
 ```
 docs/design/
   README.md                     # このファイル
+  reference-summary.md          # テンプレートの参考にした書籍の要旨
   templates/
     overview.md                 # 全体の設計書のテンプレート
     common-component.md         # 共通部品のテンプレート
