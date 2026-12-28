@@ -26,10 +26,12 @@
 | R1 | SPAにログイン画面を作る。パスワードの入力はCognitoのログイン画面（Hosted UI）と、その先のIDプロバイダーに任せる |
 | R2 | ユーザープールを2つに分ける。カスタマーはEntra External ID、従業員はEntra IDと連携する |
 | R3 | ユーザーとロールはDBで管理し、ロールに応じてAPIの利用を制限する |
-| R4 | すべてのトークンに期限を設け、定期的に更新する。Cognitoは既定の期限を使い、アプリのJWTもそれに合わせる |
+| R4 | すべてのトークンに期限を設け、定期的に更新する。IDトークンとアクセストークンは既定の期限を使い、アプリのJWTもそれに合わせる。カスタマーも従業員も、ログインから1日で再ログインにする |
 | R5 | ユーザープールが増えても、業務APIとテーブル構成を変えずに対応できる |
 | R6 | SPAのコンテナイメージは、カスタマー用と従業員用の2つに分ける。接続先は環境変数で切り替える |
 | R7 | APIのコンテナイメージは1つにし、カスタマーと従業員で共用する |
+| R8 | カスタマーがログアウトしたら、CognitoとEntra External IDの両方からログアウトさせる（チェーンログアウト）。従業員は、Entra IDからはログアウトさせない |
+| R9 | カスタマーはCloudFront経由、従業員はイントラネットから内部ALB経由で接続する。従業員のトークンは、カスタマーの入口では受け付けない |
 
 ### 1.3 やらないこと
 
@@ -53,7 +55,7 @@
 **例外**
 
 - DBに登録がない、または停止中の利用者には「利用できません」と表示し、機能を表示しない。
-- リフレッシュトークンの期限が切れたら、SPAはログイン画面に戻す。
+- リフレッシュトークンの期限（1日）が切れたら、SPAはログイン画面に戻す。
 
 ## 2. 方式の検討
 
@@ -63,12 +65,17 @@ Cognitoのトークンを、ロール入りの「アプリJWT」に交換する�
 
 ```mermaid
 flowchart TB
-  CU[カスタマー] --> SC
-  EU[従業員] --> SE
+  CU[カスタマー] -->|インターネット| CF[CloudFront]
+  EU[従業員] -->|イントラネット| ALBE["従業員用の内部ALB"]
+  CF --> ALBC["カスタマー用のALB"]
+  ALBC --> SC
+  ALBC -->|"/api/*"| API
+  ALBE --> SE
+  ALBE -->|"/api/*"| API
   subgraph ecs[コンテナ]
     SC["SPAイメージ<br/>customer"]
     SE["SPAイメージ<br/>employee"]
-    API["共用APIイメージ<br/>Jakarta EE"]
+    API["共用APIイメージ<br/>Open Liberty"]
   end
   subgraph cognito[Cognito]
     CP["customerプール"]
@@ -88,24 +95,29 @@ flowchart TB
   API -->|ロールを取得| DB
 ```
 
-図のSPAからの矢印は、ブラウザで動くSPAからの通信を表す。SPAのコンテナは、画面のファイルと設定を配るだけである。
+図のSPAからの矢印は、ブラウザで動くSPAからの通信を表す。APIへの通信も、実際には図の入口（CloudFront、ALB）を通る。SPAのコンテナは、画面のファイルと設定を配るだけである。
 
 | 部品 | 役割 | 持たない役割 |
 |---|---|---|
 | Entra ID / External ID | 本人確認 | このシステムのロール |
 | Cognito（2プール） | IDプロバイダーとの連携、トークンの発行と更新 | ロールの管理 |
 | 認証API | IDトークンの検証、ロールの取得、アプリJWTの発行 | パスワードの扱い |
+| 入口の検査（APIの共通処理） | プールと入口のホスト名の組が正しいかの確認 | ロールの判断 |
 | 業務API | アプリJWTの検証、ロールによる制限 | ユーザープールの違いの判断 |
 | DB | ユーザー、ロール、外部IDとの対応 | パスワードの保存 |
 | SPA（2イメージ） | 自分のプールでのログイン、トークンの更新、画面の出し分け | 権限の最終判断、もう一方のプールの情報 |
 
-【仮】3つのコンテナはECS Fargateで動かし、前にALBを置く。DBはAurora PostgreSQLにする。
+APIは、Jakarta EEの実行環境としてOpen Libertyで動かす。
 
-| URL | 振り分け先 |
-|---|---|
-| `https://app.example.com/` | SPA customer |
-| `https://staff.example.com/` | SPA employee |
-| 上の2つのドメインの `/api/*` | API（同じコンテナ） |
+3つのコンテナはECS Fargateで動かす。DBはAurora PostgreSQLにする。
+
+| URL | 入口 | 振り分け先 |
+|---|---|---|
+| `https://app.example.com/` | CloudFront → カスタマー用のALB | SPA customer |
+| `https://staff.example.com/` | イントラネット → 従業員用の内部ALB | SPA employee |
+| 上の2つのドメインの `/api/*` | それぞれの入口 | API（同じコンテナ） |
+
+APIのコンテナは1つのECSサービスとし、2つのALBのターゲットグループに登録する。
 
 画面とAPIが同じドメインになるため、CORSの設定は要らない。AmplifyはSPAに組み込むライブラリだけを使い、Amplify Hostingは使わない。
 
@@ -143,6 +155,26 @@ flowchart TB
 | A | ソースは1つ。ビルド時に種類を指定して2つのイメージを作り、接続先は起動時の環境変数で渡す | 採用。従業員用の画面のコードが、カスタマーに配られない。開発、検証、本番で同じイメージを使える |
 | B | イメージは1つ。環境変数だけで2種類として動かす | 不採用。R6に合わない。従業員用のコードもカスタマーのブラウザに届く |
 | C | ソースから2つに分ける | 不採用。ログインや更新の処理を二重に直すことになる |
+
+### 2.6 ログアウトの範囲と順番
+
+CognitoのログアウトだけではEntraのログインが残る（OIDC連携のため）。R8に合わせ、カスタマーはEntraまで続けてログアウトさせる。
+
+| 案 | 概要 | 判断と理由 |
+|---|---|---|
+| A | Cognitoからログアウトし、SPAの中継用URL（`/auth/logout`）に戻ってから、Entraのログアウトへ移す | 【仮】カスタマーに採用。それぞれに登録する戻り先が、固定のURLだけで済む |
+| B | Cognitoの戻り先（`logout_uri`）に、Entraのログアウト用URLを直接指定する | 不採用。戻り先はCognitoに登録したURLに限られる。Entraに渡すパラメーター付きのURLの扱いが、公式文書に書かれていない |
+| C | Cognitoからだけログアウトする | 従業員に採用。社内の他のシステムのログインに影響させない。カスタマーには、R8を満たさないため不採用 |
+
+従業員は、ログアウト後にログインボタンを押すと、Entra IDのログインが残っていればパスワードなしで再びログインできる。
+
+### 2.7 入口の分け方
+
+| 案 | 概要 | 判断と理由 |
+|---|---|---|
+| A | ALBを2つに分ける。カスタマー用も内部ALBにし、CloudFrontのVPCオリジンでつなぐ | 【仮】採用。どちらのALBもインターネットに公開しない。カスタマーの入口から従業員用の画面に届かない |
+| B | ALBを2つに分け、カスタマー用はインターネット向けにする | 不採用。CloudFrontを通らない接続を、独自ヘッダーやセキュリティグループで防ぐ設定が増える |
+| C | 1つのALBを共用する | 不採用。ホスト名の振り分けの設定を誤ると、従業員用の画面がインターネットに出る |
 
 ## 3. インタフェース仕様
 
@@ -222,6 +254,7 @@ IDトークンを使うのは、`custom:oid` がIDトークンに入るため。
 | 401 | INVALID_TOKEN | アプリJWTがない、不正、期限切れ | アプリJWTを1回取り直す。それでも失敗ならログイン画面へ |
 | 403 | USER_NOT_REGISTERED | DBに外部IDの登録がない | 「利用できません」と表示する |
 | 403 | USER_DISABLED | DBで停止中 | 「利用できません」と表示する |
+| 403 | ENTRY_NOT_ALLOWED | そのプールの利用者に許していない入口から呼んだ | 正しいURLを開くよう案内する。再送しない |
 | 403 | FORBIDDEN | ロールが足りない | 権限がないと表示する。再送しない |
 | 503 | AUTH_UNAVAILABLE | Cognitoの公開鍵を取得できず、手元にもない | 時間を空けて再送する |
 
@@ -236,7 +269,7 @@ sequenceDiagram
   participant S as SPA
   participant C as Cognito
   participant E as Entra
-  participant A as Jakarta EE
+  participant A as API（Open Liberty）
   participant D as DB
   U->>S: ログインボタンを押す
   S->>C: 認可リクエスト（PKCE）
@@ -261,8 +294,9 @@ sequenceDiagram
 1. 署名を検証する前に `iss` を読み、設定済みのプールの一覧と照合する。一覧になければ401を返す。
 2. 一致したプールの公開鍵で署名を検証する。鍵のURLは設定から作り、トークンの値からは作らない。
 3. `aud` がそのプールのアプリクライアントID、`token_use` が `id`、`exp` が期限内であることを確認する。
-4. プール名と `custom:oid` の組でDBを検索する。`custom:oid` がない場合は、登録なしとして403を返す。
-5. ユーザーが有効なら、ロールを取得してアプリJWTを発行する。
+4. 一致したプールの入口のホスト名と、リクエストのHostヘッダーを比べる。違えば403（ENTRY_NOT_ALLOWED）を返す。
+5. プール名と `custom:oid` の組でDBを検索する。`custom:oid` がない場合は、登録なしとして403を返す。
+6. ユーザーが有効なら、ロールを取得してアプリJWTを発行する。
 
 ### 4.2 画面側の動き
 
@@ -275,7 +309,30 @@ SPAごとに使うプールは1つに決まる。Amplifyの設定はアプリ全
 | API呼び出し | HttpInterceptorがアプリJWTを付ける。付ける相手は同じドメインの `/api` だけにする |
 | 更新 | アプリJWTの残りが1分を切ったら、`fetchAuthSession({ forceRefresh: true })` でIDトークンを更新し、アプリJWTと交換し直す。同時に複数のAPIを呼んでも、更新は1回にまとめる |
 | 画面の出し分け | `GET /me` のロールで表示を切り替える。これは見た目のためで、制限はAPIが行う |
-| ログアウト | メモリのアプリJWTを消し、Amplifyの `signOut` を呼ぶ |
+| ログアウト（従業員） | メモリのアプリJWTを消し、Amplifyの `signOut` を呼ぶ。リフレッシュトークンが無効になり、Cognitoのログアウトを通ってログイン画面に戻る |
+| ログアウト（カスタマー） | 従業員と同じ処理のあと、Entraからもログアウトさせる。順番は下のとおり |
+
+カスタマーのチェーンログアウト：
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as カスタマー
+  participant S as SPA
+  participant C as Cognito
+  participant E as Entra External ID
+  U->>S: ログアウトボタンを押す
+  S->>S: アプリJWTを消す
+  S->>C: リフレッシュトークンを無効にする（signOut）
+  S->>C: /logout（logout_uri=/auth/logout）
+  C-->>S: Cognitoのログインを消し、/auth/logout に戻す
+  S->>E: ログアウト（post_logout_redirect_uri=/）
+  E-->>S: Entraのログインを消し、ログイン画面に戻す
+```
+
+- `/auth/logout` は、開いたらすぐにEntraのログアウトへ移すだけの画面にする。未ログインでも開けるようにする。
+- 戻り先は事前に登録する。Cognitoには「許可するサインアウトURL」として `https://app.example.com/auth/logout` を、Entraにはアプリ登録のリダイレクトURIとして `https://app.example.com/` を登録する。
+- `logout_hint` を渡さない場合、Entraがアカウントの選択画面を出すことがある（未決事項の8番）。
 
 ### 4.3 コンテナと環境変数
 
@@ -283,7 +340,7 @@ SPAごとに使うプールは1つに決まる。Amplifyの設定はアプリ全
 |---|---|---|
 | sample-spa-customer | nginxとカスタマー用の画面 | `docker build --build-arg APP_TYPE=customer` |
 | sample-spa-employee | nginxと従業員用の画面 | `docker build --build-arg APP_TYPE=employee` |
-| sample-api | Jakarta EEの実行環境とAPI | `docker build` |
+| sample-api | Open LibertyとAPI | `docker build`。公式イメージ（`icr.io/appcafe/open-liberty` のkernel-slim）に、`features.sh` で必要な機能だけを足す |
 
 SPAはブラウザで動くため、コンテナの環境変数を直接は読めない。nginxの起動時に環境変数から `/config.json` を作り、SPAがそれを読む。
 
@@ -296,6 +353,7 @@ SPAの環境変数（2イメージで名前は同じ、値が違う）：
 | COGNITO_DOMAIN | Cognitoのドメイン | `login.example.com` | `staff-login.example.com` |
 | COGNITO_IDP_NAME | 連携先の名前 | `EntraExternalID` | `EntraID` |
 | APP_BASE_URL | 自分のURL。戻り先に使う | `https://app.example.com` | `https://staff.example.com` |
+| ENTRA_LOGOUT_URL | Entraのログアウト用URL。External IDのOpenID構成にある `end_session_endpoint` の値を使う | `https://〈External IDのドメイン〉/...` | 指定しない |
 
 APIの環境変数：
 
@@ -304,12 +362,14 @@ APIの環境変数：
 | AUTH_POOLS | 受け付けるプールの名前 | `customer,employee` |
 | AUTH_POOL_CUSTOMER_ISSUER | customerプールの発行元 | `https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_AAAA` |
 | AUTH_POOL_CUSTOMER_CLIENT_ID | customerのクライアントID | `1aaa...` |
+| AUTH_POOL_CUSTOMER_ENTRY_HOST | customerプールの利用者を受け付ける入口のホスト名 | `app.example.com` |
 | AUTH_POOL_EMPLOYEE_ISSUER | employeeプールの発行元 | `https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_BBBB` |
 | AUTH_POOL_EMPLOYEE_CLIENT_ID | employeeのクライアントID | `2bbb...` |
+| AUTH_POOL_EMPLOYEE_ENTRY_HOST | employeeプールの利用者を受け付ける入口のホスト名 | `staff.example.com` |
 | DB_URL、DB_USER、DB_PASSWORD | DBの接続先 | Secrets Managerから渡す |
 | APP_JWT_PRIVATE_KEY | アプリJWTの秘密鍵 | Secrets Managerから渡す |
 
-- 必須の環境変数が1つでも欠けていれば、コンテナは起動を失敗させる。誤った設定のまま動き続けるのを防ぐ。
+- 必須の環境変数が1つでも欠けていれば、コンテナは起動を失敗させる。誤った設定のまま動き続けるのを防ぐ。ENTRA_LOGOUT_URLは、customerイメージだけ必須にする。
 - `/config.json` は誰でも読める。SPAの環境変数に秘密の値を入れない。`Cache-Control: no-store` も付ける。
 
 ### 4.4 トークンの期限
@@ -318,11 +378,14 @@ APIの環境変数：
 |---|---|---|---|
 | Cognito IDトークン | 60分（既定） | Amplifyの既定（localStorage） | リフレッシュトークンで更新 |
 | Cognito アクセストークン | 60分（既定） | 同上 | 同上 |
-| Cognito リフレッシュトークン | 30日（既定） | 同上 | 切れたら再ログイン |
+| Cognito リフレッシュトークン | 1日（既定の30日から変更） | 同上 | 切れたら再ログイン |
 | アプリJWT | IDトークンのexpと同じ（最長60分） | メモリだけ | IDトークンの更新後に交換し直す |
 
+- リフレッシュトークンの1日は、最後の操作からではなく、ログインした時刻から数える。IDトークンを更新しても延びない。
+- 1日で切れるのは、このシステムのログインである。Entraのログインが残っていれば、パスワードなしで再びログインできることがある（未決事項の9番）。
+- 期限切れの直前に更新したトークンは、IDトークンの期限まで使える。そのため、実際に使えなくなるのはログインから最長で約25時間後になる。
 - ロールの変更と利用停止は、最長60分でAPIに反映される。
-- Entraでアカウントを止めても、Cognitoのリフレッシュトークンはそれだけでは無効にならない。最長30日は更新できてしまうため、**利用停止はDBの `users.status` でも行う**。
+- Entraでアカウントを止めても、Cognitoのリフレッシュトークンはそれだけでは無効にならない。最長1日は更新できてしまうため、**利用停止はDBの `users.status` でも行う**。
 
 ### 4.5 クラスとテーブル
 
@@ -333,11 +396,14 @@ APIの環境変数：
 | TokenExchangeService | Service | 検証、ユーザーの取得、発行の流れ | 新規 |
 | IdTokenVerifier | Service（interface） | IDトークンを検証し、プール名と外部IDを返す | 新規 |
 | CognitoIdTokenVerifier | Infrastructure | Cognito用の実装。公開鍵を保持する | 新規 |
+| EntryHostFilter | Resource（共通処理） | アプリJWTの `pool` と、Hostヘッダーの組を確認する。JWTの検証後、すべての業務APIの前に動く | 新規 |
 | AppTokenIssuer | Service | アプリJWTを組み立て、RS256で署名する | 新規 |
 | User | Domain | 有効かどうかを判断し、ロールを持つ | 新規 |
 | UserRepository | Repository | 外部IDでユーザーとロールを取得する | 新規 |
 
-業務APIは `@RolesAllowed` でロールを指定する。アプリJWTの検証は、実行環境のMicroProfile JWTに任せる。
+業務APIは `@RolesAllowed` でロールを指定する。アプリJWTの検証は、Open LibertyのMicroProfile JWT（`mpJwt-2.1`）に任せる。
+
+Open Libertyは、期限の判定で5分のずれを既定で許す。未決事項の5番の【仮】（ずれを許さない）に合わせるため、`server.xml` の `mpJwt` に `clockSkew="-1"` を指定し、MicroProfileの設定 `mp.jwt.verify.clock.skew`（既定は0秒）を有効にする。
 
 ```java
 @GET
@@ -388,8 +454,12 @@ erDiagram
 | `custom:oid` の保護 | スコープは `openid email profile` だけを許可し、`aws.cognito.signin.user.admin` は許可しない。このスコープがなければ、利用者は自分の属性を更新できない |
 | Entraの設定 | `oid` を受け取るため、CognitoからEntraへ要求するスコープに `profile` を含める |
 | 署名鍵 | 秘密鍵はSecrets Managerに置く。`kid` を付け、新旧2つの公開鍵を並べて切り替えられるようにする |
+| CloudFrontのキャッシュ | `/api/*`、`/config.json`、`index.html` はキャッシュしない（CachingDisabled）。最短のキャッシュ時間が0より長いポリシーでは、`no-store` を付けてもキャッシュされるため。`/api/*` は、Authorizationヘッダーを含むすべてのヘッダーをALBに渡す（AllViewer） |
+| CloudFrontとALBの接続 | 【仮】VPCオリジンを使う。東京リージョンでは、アベイラビリティーゾーン `apne1-az3` が使えないため、サブネットの配置で避ける |
+| 従業員の通信経路 | 画面とAPIはイントラネットだけで届く。ただしCognitoとEntra IDのログイン画面はインターネットにあるため、社内からの接続を許可しておく |
 | CORS | 許可しない。画面とAPIが同じドメインのため不要 |
-| 入口の違いの扱い | どちらのURLから来たかで権限を変えない。URLは利用者が選べるため、判定にはアプリJWTのロールだけを使う |
+| 入口の違いの扱い | プールごとに決めた入口のホスト名と、Hostヘッダーが違うリクエストを403で拒否する。IDトークンの交換と業務APIの両方で確認する。入口はURLを選べば変えられるため、権限を与える根拠には使わない。ロールの判定は、アプリJWTだけで行う |
+| Hostヘッダーを信頼できる理由 | 2つのALBは、自分のホスト名だけをAPIとSPAに振り分け、それ以外は既定のルールで403を返す。CloudFrontからHostヘッダーを偽っても、従業員用のホスト名ではAPIに届かない。ALBの `routing.http.preserve_host_header.enabled`（既定はfalse）を `true` にし、Hostヘッダーを変えずにAPIへ渡す |
 | XSS対策 | nginxでContent-Security-Policyを設定する。リフレッシュトークンがlocalStorageに残るため、特に重要 |
 | ログ | ユーザーID、プール名、結果、`jti` を記録する。トークンの本文、氏名、メールアドレスは記録しない |
 | 後方互換性 | 初回のため影響なし。ロールの名前はAPIの契約になるので、後から変えない |
@@ -397,7 +467,7 @@ erDiagram
 ### 4.7 ユーザープールを増やすとき（R5）
 
 1. Cognitoにユーザープールと連携先を作る。
-2. APIの環境変数に、プール名、発行元、クライアントIDを1組足す。
+2. APIの環境変数に、プール名、発行元、クライアントID、入口のホスト名を1組足す。
 3. SPAのイメージを1つ足す。既存の画面と同じでよければ、既存のイメージを別の環境変数で動かす。
 4. DBに利用者とロールを登録する。
 
@@ -421,17 +491,20 @@ sample-spa/                                   # Angular
   src/app/login/
     login.component.ts                        # 新規：ログイン画面
     callback.component.ts                     # 新規：Cognitoからの戻り先
+    logout.component.ts                       # 新規：Cognitoから戻り、Entraのログアウトへ移す（customerだけ）
   src/app/routes.customer.ts                  # 新規：カスタマー用の画面の一覧
   src/app/routes.employee.ts                  # 新規：従業員用の画面の一覧
-sample-api/                                   # Jakarta EE
+sample-api/                                   # Jakarta EE（Open Liberty）
   Dockerfile                                  # 新規：共用のAPIイメージ
   openapi/sample-api.yaml                     # 新規
+  src/main/liberty/config/server.xml          # 新規：使う機能、mpJwtの設定
   src/main/java/com/example/sample/auth/
     AuthTokenResource.java                    # 新規
     MeResource.java                           # 新規
     TokenExchangeService.java                 # 新規
     IdTokenVerifier.java                      # 新規：発行元が変わる境界
     CognitoIdTokenVerifier.java               # 新規
+    EntryHostFilter.java                      # 新規：プールと入口の組の確認
     AppTokenIssuer.java                       # 新規
   src/main/java/com/example/sample/user/
     User.java                                 # 新規
@@ -445,17 +518,19 @@ sample-api/                                   # Jakarta EE
     AuthTokenApiTest.java                     # 新規
 infra/                                        # AWSの構成定義
   cognito.*                                   # 新規：ユーザープール2つ、連携、クライアント
-  containers.*                                # 新規：SPA 2つとAPI 1つ、ALBの振り分け
+  containers.*                                # 新規：SPA 2つとAPI 1つ
+  network.*                                   # 新規：CloudFront、ALB 2つと振り分け
   data.*                                      # 新規：DB、署名鍵
 ```
 
-**リリース手順と戻し方**：Entraのアプリ登録とCognito、DB、API、SPAの順に出す。初回リリースなので、問題があればALBの振り分けを止める。2回目以降は、1つ前のイメージに戻す。APIは共用なので、戻すと両方の画面に影響する。
+**リリース手順と戻し方**：Entraのアプリ登録とCognito、DB、API、SPAの順に出す。初回リリースなので、問題があれば2つのALBの振り分けを止める。2回目以降は、1つ前のイメージに戻す。APIは共用なので、戻すと両方の画面に影響する。
 
 ## 6. 影響範囲
 
 | 対象 | 影響 | 対応 |
 |---|---|---|
-| Entra ID / External IDの管理者 | Cognitoを連携先として登録する必要がある | リダイレクトURIと必要なスコープを伝え、登録を依頼する |
+| Entra ID / External IDの管理者 | Cognitoを連携先として登録する必要がある | リダイレクトURIと必要なスコープを伝え、登録を依頼する。External IDには、ログアウト後の戻り先も登録する |
+| 社内ネットワークの管理者 | イントラネットから内部ALBへの経路と、名前解決が必要になる | 従業員用のURLの登録と、CognitoとEntra IDへの接続の許可を依頼する |
 | 運用 | 利用者とロールの登録、停止の作業が発生する | 手順書を作る。退職時はEntraとDBの両方を止める |
 | 業務APIの開発者 | APIごとに必要なロールを決める必要がある | 各設計書の3章に書く |
 | 他のAPI・バッチ | 初回のため、なし | なし |
@@ -481,6 +556,15 @@ infra/                                        # AWSの構成定義
 | 14 | 環境変数の不足 | COGNITO_CLIENT_IDを渡さずに起動する | 起動に失敗し、足りない名前がログに出る | R6 |
 | 15 | APIの共用 | 1つのAPIに、両方のアプリJWTで同時にアクセスする | それぞれ自分のロールで判定される | R7 |
 | 16 | ログアウト | ログアウト後に、画面を再読み込みする | ログイン画面が出る。古いリフレッシュトークンは使えない | R1 |
+| 17 | カスタマーのチェーンログアウト | ログアウト後に、もう一度ログインボタンを押す | Entra External IDが認証を求める | R8 |
+| 18 | 従業員のログアウト | ログアウト後に、社内の別のシステムを開く | Entra IDのログインは残っている | R8 |
+| 19 | 1日の期限 | カスタマーと従業員のそれぞれで、ログインから1日を過ぎて、トークンを更新する | 更新に失敗し、ログイン画面に戻る | R4 |
+| 20 | カスタマーの入口 | インターネットから、ALBに直接接続する | 接続できない。CloudFront経由なら接続できる | R9 |
+| 21 | 従業員の入口 | インターネットから、従業員用のURLを開く | 接続できない。イントラネットからなら接続できる | R9 |
+| 22 | 従業員のアプリJWTと入口 | 従業員のアプリJWTで、`app.example.com` の業務APIを呼ぶ | 403 ENTRY_NOT_ALLOWED。`staff.example.com` なら成功する | R9 |
+| 23 | 従業員のIDトークンと入口 | 従業員のIDトークンを、`app.example.com` の `/auth/token` に送る | 403 ENTRY_NOT_ALLOWED。アプリJWTを発行しない | R9 |
+| 24 | Hostヘッダーの偽装 | カスタマー用のALBに、Hostを `staff.example.com` にして送る | ALBが403を返し、APIに届かない | R9 |
+| 25 | CloudFrontのキャッシュ | 2人のカスタマーが、続けて `GET /api/v1/me` を呼ぶ | それぞれ自分の情報が返る | R9 |
 
 境界値：
 
@@ -496,16 +580,21 @@ infra/                                        # AWSの構成定義
 | No | 論点 | 担当 | 期限 | 結論 |
 |---|---|---|---|---|
 | 1 | Hosted UIのボタン画面を見せるか、飛ばすか（2.4） | 〈氏名〉 | 〈日付〉 | 【仮】飛ばす |
-| 2 | ログアウト時に、Entraからもログアウトさせるか。OIDC連携では、CognitoのログアウトだけではEntraのログインが残る | 〈氏名〉 | 〈日付〉 | |
-| 3 | リフレッシュトークンの30日とlocalStorage保管を、カスタマーにも適用してよいか。共有PCで使うなら短くする | 〈氏名〉 | 〈日付〉 | 【仮】既定のまま |
-| 4 | 従業員用のURLを、社内ネットワークや管理端末に限るか。ドメインが分かれているので、ALBやWAFで制限できる | 〈氏名〉 | 〈日付〉 | |
+| 2 | ログアウト時に、Entraからもログアウトさせるか（2.6） | 〈氏名〉 | 2026年12月28日 | カスタマーはさせる（チェーンログアウト）。従業員はさせない |
+| 3 | リフレッシュトークンの期限と保管場所（4.4） | 〈氏名〉 | 2026年12月28日 | カスタマーも従業員も1日にする。保管場所は【仮】localStorageのまま |
+| 4 | 従業員用のURLを、社内ネットワークや管理端末に限るか（2.1） | 〈氏名〉 | 2026年12月28日 | イントラネットから内部ALB経由に限る。カスタマーはCloudFront経由にする |
 | 5 | 期限の判定で許す、サーバー間の時刻のずれ | 〈氏名〉 | 〈日付〉 | 【仮】なし |
 | 6 | 3つ目以降のユーザープールの利用者と連携先 | 〈氏名〉 | 〈日付〉 | |
-| 7 | コンテナの実行環境、Jakarta EEの実行環境、DBの製品 | 〈氏名〉 | 〈日付〉 | 【仮】2.1のとおり |
+| 7 | コンテナの実行環境、Jakarta EEの実行環境、DBの製品（2.1） | 〈氏名〉 | 2026年12月28日 | ECS Fargate、Open Liberty、Aurora PostgreSQLにする |
+| 8 | チェーンログアウトの順番（2.6）と、Entraのアカウント選択画面を省くか。省くには `login_hint` クレームを `logout_hint` として渡す。External IDでも使えるかは確認が必要 | 〈氏名〉 | 〈日付〉 | 【仮】2.6の案A。選択画面は省かない |
+| 9 | カスタマーの1日の期限が切れたときに、Entraからもログアウトさせるか。させないと、パスワードなしで再びログインできることがある | 〈氏名〉 | 2026年12月28日 | させない |
+| 10 | 従業員のアプリJWTを、CloudFront側の `/api` で拒否するか。拒否しないと、発行済みのJWTがあればイントラネットの外からもAPIを呼べる | 〈氏名〉 | 2026年12月28日 | 拒否する（4.6）。確認の方法は【仮】Hostヘッダーで見分け、カスタマーのトークンも従業員の入口では拒否する |
+| 11 | CloudFrontとカスタマー用ALBのつなぎ方（2.7） | 〈氏名〉 | 〈日付〉 | 【仮】VPCオリジンと内部ALB |
+| 12 | 発行APIの性能目標（4.6） | 〈氏名〉 | 〈日付〉 | 【仮】毎秒20件で、95%を500ミリ秒以内 |
 
 ## 参考
 
-確認日：2026年12月27日
+確認日：2026年12月28日
 
 - [Cognito：アプリクライアントの作成（トークンの既定期限）](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_CreateUserPoolClient.html)
 - [Cognito：JWTの検証](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-tokens-verifying-a-jwt.html)
@@ -517,3 +606,15 @@ infra/                                        # AWSの構成定義
 - [Entra：IDトークンのクレーム](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference)
 - [Amplify：セッションの管理](https://docs.amplify.aws/ai/pages/frontend/auth/manage-user-sessions.md)
 - [MicroProfile JWT 2.1](https://download.eclipse.org/microprofile/microprofile-jwt-auth-2.1/microprofile-jwt-auth-spec-2.1.pdf)
+- [Cognito：リフレッシュトークン](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-refresh-token.html)
+- [Entra：OpenID Connectのサインアウト](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
+- [Entra：アカウント選択画面を出さないサインアウト](https://learn.microsoft.com/en-us/troubleshoot/entra/entra-id/app-integration/sign-out-of-openid-connect-oauth2-applications-without-user-selection-prompt)
+- [CloudFront：VPCオリジン](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html)
+- [CloudFront：ALBへの直接接続の制限](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html)
+- [CloudFront：管理キャッシュポリシー](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html)
+- [CloudFront：管理オリジンリクエストポリシー](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)
+- [ECS：サービスの負荷分散](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-load-balancing.html)
+- [Open Liberty：MicroProfile JWT 2.1の時刻のずれの設定](https://openliberty.io/blog/2022/10/27/22.0.0.12-beta.html)
+- [Open Liberty：コンテナイメージ](https://github.com/OpenLiberty/ci.docker)
+- [ALB：ロードバランサーの属性（Hostヘッダーの保持）](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/application-load-balancers.html)
+- [ALB：リスナールール](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-update-rules.html)
